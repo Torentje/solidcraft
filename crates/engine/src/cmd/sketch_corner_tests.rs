@@ -1934,3 +1934,125 @@ fn a_fillet_by_point_names_the_projected_line_it_left_out() {
     let f = run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": "3 mm"}));
     assert_eq!(curves(&f).len(), 1, "{f}");
 }
+
+
+#[test]
+fn fillet_radius_zero_removes_arc_by_arc_or_lines_and_restores_sharp_corner() {
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})));
+    let a0 = area(&s);
+
+    // Round corner between c[0] and c[1], then remove the arc by selecting the arc directly with radius 0.
+    let f1 = run(&mut s, "sketch.fillet", json!({"a": c[0], "b": c[1], "radius": 5}));
+    let arc1 = curves(&f1)[0].clone();
+    assert!(area(&s) < a0 - 1.0);
+    run(&mut s, "sketch.fillet", json!({"arc": arc1, "radius": 0}));
+    assert!(solved(&s));
+    assert!((area(&s) - a0).abs() < 1e-6, "area after arc removal: {}", area(&s));
+    assert!(!sk(&s).curves.iter().any(|k| matches!(k.kind, CurveKind::Arc { .. })));
+
+    // Round again, then remove the arc by selecting its two adjacent lines with radius 0.
+    run(&mut s, "sketch.fillet", json!({"a": c[0], "b": c[1], "radius": 4}));
+    assert!(area(&s) < a0 - 1.0);
+    run(&mut s, "sketch.fillet", json!({"a": c[0], "b": c[1], "radius": "0 mm"}));
+    assert!(solved(&s));
+    assert!((area(&s) - a0).abs() < 1e-6, "area after line-pair R=0: {}", area(&s));
+    assert!(!sk(&s).curves.iter().any(|k| matches!(k.kind, CurveKind::Arc { .. })));
+}
+
+#[test]
+fn fillet_radius_zero_on_one_of_four_equal_fillets_preserves_remaining_radius() {
+    use std::f64::consts::PI;
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})));
+    let a0 = area(&s);
+    let pts: Vec<String> = c.iter().map(|id| format!("{id}.end")).collect();
+    let f = run(&mut s, "sketch.fillet", json!({"points": pts, "radius": 3}));
+    let arcs = curves(&f);
+    assert_eq!(arcs.len(), 4);
+
+    // Remove the first arc (the one holding the Radius dimension): the remaining 3 must keep a Radius constraint.
+    run(&mut s, "sketch.fillet", json!({"points": [{"arc": arcs[0]}], "radius": 0}));
+    assert!(solved(&s));
+    let k = sk(&s);
+    let arc_count = k.curves.iter().filter(|x| matches!(x.kind, CurveKind::Arc { .. })).count();
+    let rad_count = k.constraints.iter().filter(|x| matches!(x.kind, solidcraft_sketch::ConstraintKind::Radius { .. })).count();
+    assert_eq!(arc_count, 3);
+    assert_eq!(rad_count, 1, "remaining equal fillets must keep driving radius constraint");
+    let one_corner = 9.0 - PI * 9.0 / 4.0;
+    assert!((area(&s) - (a0 - 3.0 * one_corner)).abs() < 1e-5, "area={}", area(&s));
+
+    // Remove the remaining 3 arcs in one go.
+    run(&mut s, "sketch.fillet", json!({"points": [{"arc": arcs[1]}, {"arc": arcs[2]}, {"arc": arcs[3]}], "radius": 0}));
+    assert!(solved(&s));
+    assert!((area(&s) - a0).abs() < 1e-5, "restored area={}", area(&s));
+    assert!(!sk(&s).curves.iter().any(|x| matches!(x.kind, CurveKind::Arc { .. })));
+}
+
+#[test]
+fn fillet_radius_zero_preserves_virtual_sharp_corner_dimensions() {
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})));
+    run(&mut s, "sketch.dimension", json!({"entities": [c[0]], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": [c[1]], "value": 20}));
+    let a0 = area(&s);
+
+    let f = run(&mut s, "sketch.fillet", json!({"a": c[0], "b": c[1], "radius": 5}));
+    let arc = curves(&f)[0].clone();
+    assert_eq!(f["virtual_corners"].as_array().map(Vec::len), Some(1));
+
+    // Removing the fillet with radius 0 must reuse the virtual sharp corner and keep dimensions intact.
+    run(&mut s, "sketch.fillet", json!({"arc": arc, "radius": 0}));
+    assert!(solved(&s));
+    assert!((area(&s) - a0).abs() < 1e-5, "restored area={}", area(&s));
+    assert!(!sk(&s).curves.iter().any(|x| matches!(x.kind, CurveKind::Arc { .. })));
+}
+
+#[test]
+fn fillet_radius_zero_extends_separate_lines_and_refuses_negative() {
+    let mut s = new_sketch();
+    let l1 = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]})))[0].clone();
+    let l2 = curves(&run(&mut s, "sketch.line", json!({"points": [[20, 5], [20, 20]]})))[0].clone();
+
+    // Negative radius is still refused.
+    let err = s.execute("sketch.fillet", &json!({"a": l1, "b": l2, "radius": -1})).unwrap_err().to_string();
+    assert!(err.contains("zero or positive"), "{err}");
+
+    // Radius 0 brings the two separate lines together at their sharp intersection (20, 0).
+    run(&mut s, "sketch.fillet", json!({"a": l1, "b": l2, "radius": 0}));
+    let k = sk(&s);
+    let i1 = k.curve_index(&l1).unwrap();
+    let i2 = k.curve_index(&l2).unwrap();
+    let (CurveKind::Line { a: a0, b: a1 }, CurveKind::Line { a: b0, b: b1 }) = (&k.curves[i1].kind, &k.curves[i2].kind) else {
+        panic!("expected two lines");
+    };
+    let shared = [*a0, *a1].into_iter().find(|x| *x == *b0 || *x == *b1).expect("lines must share sharp corner");
+    let pos = k.point(shared).unwrap();
+    assert!((pos.x - 20.0).abs() < 1e-6 && pos.y.abs() < 1e-6, "corner at {pos:?}");
+}
+
+#[test]
+fn fillet_radius_zero_preserves_origin_and_refuses_wedge_collapse() {
+    // 1. Fillet at the sketch origin (0,0) on a rectangle: removing it with R=0 must keep origin
+    // at (0,0) and restore the sharp corner cleanly without corrupting points[0].
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})));
+    let a0 = area(&s);
+    let f = run(&mut s, "sketch.fillet", json!({"a": c[3], "b": c[0], "radius": 4}));
+    let arc = curves(&f)[0].clone();
+    run(&mut s, "sketch.fillet", json!({"arc": arc, "radius": 0}));
+    assert!(solved(&s));
+    assert!((area(&s) - a0).abs() < 1e-5, "restored area={}", area(&s));
+    let k = sk(&s);
+    let orig = k.point(0).unwrap();
+    assert!(orig.x.abs() < 1e-9 && orig.y.abs() < 1e-9, "origin moved: {orig:?}");
+
+    // 2. Wedge/sector (two radii meeting at center + arc joining their outer ends): R=0 must refuse
+    // instead of collapsing both lines to zero length.
+    let mut sw = new_sketch();
+    let l1 = curves(&run(&mut sw, "sketch.line", json!({"points": [[0, 0], [10, 0]]})))[0].clone();
+    let l2 = curves(&run(&mut sw, "sketch.line", json!({"points": [[0, 0], [0, 10]]})))[0].clone();
+    let wa = curves(&run(&mut sw, "sketch.arc.three_point", json!({"start": format!("{l1}.end"), "end": format!("{l2}.end"), "through": [7.0710678, 7.0710678]})))[0].clone();
+    let err = sw.execute("sketch.fillet", &json!({"arc": wa, "radius": 0})).unwrap_err().to_string();
+    assert!(err.contains("collapse"), "expected collapse refusal, got: {err}");
+}

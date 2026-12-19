@@ -51,7 +51,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<TrimPathParams>(), &["dry_run", "points", "sketch"]);
     assert_keys(input_schema_for::<BreakParams>(), &["at", "curve", "points", "sketch"]);
     assert_keys(input_schema_for::<ExtendParams>(), &["at", "curve", "curves", "sketch"]);
-    assert_keys(input_schema_for::<FilletParams>(), &["a", "at", "b", "end", "point", "points", "radius", "sketch"]);
+    assert_keys(input_schema_for::<FilletParams>(), &["a", "arc", "at", "b", "end", "point", "points", "radius", "sketch"]);
     assert_keys(input_schema_for::<ChamferEqualParams>(), &["a", "b", "distance", "point", "points", "sketch"]);
     assert_keys(input_schema_for::<ChamferTwoParams>(), &["a", "b", "distance", "distance2", "point", "points", "sketch"]);
     assert_keys(input_schema_for::<ChamferDistanceAngleParams>(), &["a", "angle", "b", "distance", "point", "points", "sketch"]);
@@ -488,7 +488,9 @@ fn the_schemas_take_what_the_handlers_read() {
         &[
             (json!({"radius": 2, "point": "l1.end"}), true),
             (json!({"radius": "r", "a": "l1", "b": "l2"}), true),
+            (json!({"radius": 0, "arc": "a1"}), true),
             (json!({"radius": 2, "points": ["l1.end", {"a": "l1", "b": "l2"}]}), true),
+            (json!({"radius": 0, "points": [{"arc": "a1"}, "l1.end"]}), true),
             (json!({"point": "l1.end"}), false),
             (json!({"radius": 2}), false),
             (json!({"radius": 2, "a": "l1"}), false),

@@ -3023,7 +3023,7 @@ fn weld_corner(sk: &mut Sketch, p: &Value) {
 }
 
 fn refuse_spatial_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
-    if ["a", "b"].iter().any(|key| str_(p, key).is_some_and(|id| sk.is_spatial_corner_curve(id))) {
+    if ["a", "b", "arc"].iter().any(|key| str_(p, key).is_some_and(|id| sk.is_spatial_corner_curve(id))) {
         if cmd == "sketch.fillet" {
             return Err(bad(cmd, "not supported yet: filleting 3D or linked sketch curves, other than two drawn 3D lines that share an end point"));
         }
@@ -3072,7 +3072,7 @@ fn refuse_group_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
     if sk.groups.is_empty() {
         return Ok(());
     }
-    let named: Vec<usize> = ["a", "b"].iter().filter_map(|k| str_(p, k)).filter_map(|id| sk.curve_index(id)).collect();
+    let named: Vec<usize> = ["a", "b", "arc"].iter().filter_map(|k| str_(p, k)).filter_map(|id| sk.curve_index(id)).collect();
     // The points held coincident with `at`, through any chain of coincidences.
     let joined = |mut at: Vec<usize>| {
         loop {
@@ -3116,7 +3116,7 @@ fn refuse_offset_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
     let output = |c: usize| sk.curves.get(c).filter(|c| sk.offset_distance(&c.id).is_some()).map(|c| c.id.clone());
     let found = match str_(p, "point").and_then(|r| sk.resolve_point(r)) {
         Some(q) => (0..sk.curves.len()).filter(|c| sk.curves.get(*c).is_some_and(|x| x.kind.uses(q))).find_map(output),
-        None => ["a", "b"].iter().find_map(|k| str_(p, k).and_then(|i| sk.curve_index(i)).and_then(output)),
+        None => ["a", "b", "arc"].iter().find_map(|k| str_(p, k).and_then(|i| sk.curve_index(i)).and_then(output)),
     };
     match found {
         Some(id) => Err(bad(
@@ -3137,9 +3137,30 @@ fn refuse_offset_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
 fn release_corner_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, corners: &[Value], cmd: &str) -> Result<Vec<String>> {
     let mut at: Vec<String> = Vec::new();
     for q in corners {
-        match str_(q, "point").and_then(|r| sk.resolve_point(r)) {
-            Some(point) => at.extend(sk.curves.iter().filter(|c| c.kind.uses(point)).map(|c| c.id.clone())),
-            None => at.extend(["a", "b"].iter().filter_map(|k| str_(q, k)).map(str::to_string)),
+        if let Some(point) = str_(q, "point").and_then(|r| sk.resolve_point(r)) {
+            at.extend(sk.curves.iter().filter(|c| c.kind.uses(point)).map(|c| c.id.clone()));
+            for c in &sk.curves {
+                if let CurveKind::Arc { a, b, .. } = c.kind
+                    && (a == point || b == point)
+                {
+                    let other = if a == point { b } else { a };
+                    at.extend(sk.curves.iter().filter(|k| k.kind.uses(other)).map(|k| k.id.clone()));
+                }
+            }
+        } else if let Some(arc_id) = str_(q, "arc") {
+            at.push(arc_id.to_string());
+            if let Some(CurveKind::Arc { a, b, .. }) = sk.curve_index(arc_id).and_then(|i| sk.curves.get(i)).map(|c| c.kind.clone()) {
+                at.extend(sk.curves.iter().filter(|k| k.kind.uses(a) || k.kind.uses(b)).map(|k| k.id.clone()));
+            }
+        } else {
+            for k in ["a", "b"] {
+                if let Some(id) = str_(q, k) {
+                    at.push(id.to_string());
+                    if let Some(CurveKind::Arc { a, b, .. }) = sk.curve_index(id).and_then(|i| sk.curves.get(i)).map(|c| c.kind.clone()) {
+                        at.extend(sk.curves.iter().filter(|c| c.kind.uses(a) || c.kind.uses(b)).map(|c| c.id.clone()));
+                    }
+                }
+            }
         }
     }
     let line_or_arc = |id: &String| {
@@ -3781,7 +3802,7 @@ fn cut_corner(
 /// reference to round.
 fn corner_arg(q: &Value) -> Value {
     match q {
-        Value::Object(o) if o.contains_key("a") || o.contains_key("b") || o.contains_key("point") => q.clone(),
+        Value::Object(o) if o.contains_key("a") || o.contains_key("b") || o.contains_key("point") || o.contains_key("arc") => q.clone(),
         _ => json!({ "point": q }),
     }
 }
@@ -3990,8 +4011,22 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let r =
             super::sketch::drawn_value(doc, &r_expr, solidcraft_doc::expr::Kind::Length, on_sheet).map_err(|e| bad(cmd, format!("radius: {e}")))?;
-        if !(r > 1e-9 && r < 1e8) {
-            return Err(bad(cmd, "radius must be positive"));
+        if !(r.is_finite() && (0.0..1e8).contains(&r)) {
+            return Err(bad(cmd, "radius must be zero or positive"));
+        }
+        // Radius 0: remove an existing fillet arc (if present) and extend/join its two lines into
+        // a sharp corner, or bring two non-meeting lines to their sharp intersection.
+        if r <= 1e-9 {
+            let released = release_corner_offsets(sk, doc, &corners, cmd)?;
+            for q in &corners {
+                refuse_spatial_corner(sk, q, cmd)?;
+                refuse_offset_corner(sk, q, cmd)?;
+                sharpen_corner(sk, q, cmd)?;
+            }
+            return Ok((Vec::new(), Vec::new(), String::new(), kept_json(Vec::new()), released));
+        }
+        if corners.iter().any(|q| str_(q, "arc").is_some()) {
+            return Err(bad(cmd, "selecting a single arc directly requires radius 0 to remove it"));
         }
         // Two parallel lines are joined by a half circle, whose radius their spacing fixes (#16238).
         if let [q] = &corners[..]
@@ -4081,6 +4116,426 @@ fn parallel_pair(sk: &Sketch, p: &Value, cmd: &str) -> Result<Option<(usize, usi
         }
     }
     Ok(Some((la, lb)))
+}
+
+/// Find the unique non-axis line ending at `pt` (excluding `skip`), preferring non-construction
+/// lines when construction guides also meet at `pt`. Linked lines are kept here so
+/// [`remove_arc_and_join_lines`] refuses them explicitly instead of falling back to a guide.
+fn line_at_arc_end(sk: &Sketch, pt: usize, skip: usize) -> Option<usize> {
+    let all: Vec<usize> = (0..sk.curves.len())
+        .filter(|&i| {
+            i != skip
+                && !sk.is_ellipse_axis(i)
+                && matches!(sk.curves.get(i).map(|c| &c.kind), Some(CurveKind::Line { a, b }) if *a == pt || *b == pt)
+        })
+        .collect();
+    let picked: Vec<usize> = if all.len() == 1 {
+        all
+    } else {
+        all.into_iter().filter(|&i| sk.curves.get(i).is_some_and(|c| !c.construction)).collect()
+    };
+    match picked[..] {
+        [l] => Some(l),
+        _ => None,
+    }
+}
+
+/// Whether point `pt` is anchored away from `meet` (origin, fixed, expression-driven or linked
+/// at a different position) and must not be dragged or overwritten when joining two lines.
+fn is_pinned_away(sk: &Sketch, pt: usize, meet: Vec2) -> bool {
+    if pt == 0 {
+        return sk.point(0).is_none_or(|p| p.dist(meet) > 1e-6);
+    }
+    sk.points.get(pt).is_some_and(|q| (q.fixed || q.exprs.is_some() || q.link.is_some()) && q.pos.dist(meet) > 1e-6)
+}
+
+/// Remove fillet arc `arc_idx` connecting lines `la_idx` and `lb_idx`, then extend/trim both
+/// lines to their exact intersection and join their endpoints into a sharp corner.
+/// If a virtual sharp corner point exists from the original fillet, it is reused so dimensions
+/// measuring to that corner stay intact.
+fn remove_arc_and_join_lines(sk: &mut Sketch, arc_idx: usize, la_idx: usize, lb_idx: usize, cmd: &str) -> Result<()> {
+    if la_idx == lb_idx {
+        return Err(bad(cmd, "the arc must connect two distinct lines"));
+    }
+    if [arc_idx, la_idx, lb_idx].into_iter().any(|i| sk.curves.get(i).is_some_and(|c| sk.is_spatial_corner_curve(&c.id))) {
+        return Err(bad(cmd, "not supported yet: filleting 3D or linked sketch curves, other than two drawn 3D lines that share an end point"));
+    }
+    if sk.is_linked_curve(arc_idx) || sk.is_linked_curve(la_idx) || sk.is_linked_curve(lb_idx) {
+        return Err(bad(cmd, "cannot remove a linked fillet arc or extend a linked line"));
+    }
+    for i in [arc_idx, la_idx, lb_idx] {
+        if let Some(id) = sk.curves.get(i).filter(|c| sk.offset_distance(&c.id).is_some()).map(|c| c.id.clone()) {
+            return Err(bad(
+                cmd,
+                format!("`{id}` is an offset, and its corners follow its source curves: break the offset association first"),
+            ));
+        }
+    }
+    for l in [la_idx, lb_idx] {
+        if sk.is_ellipse_axis(l) || sk.curves.get(l).is_none_or(|c| c.infinite) {
+            return Err(bad(cmd, "radius 0 requires two finite lines"));
+        }
+    }
+    let Some(CurveKind::Arc { a: arc_s, b: arc_e, .. }) = sk.curves.get(arc_idx).map(|c| c.kind.clone()) else {
+        return Err(bad(cmd, "expected an arc"));
+    };
+    let Some(CurveKind::Line { a: a0, b: a1 }) = sk.curves.get(la_idx).map(|c| c.kind.clone()) else {
+        return Err(bad(cmd, "expected a line"));
+    };
+    let Some(CurveKind::Line { a: b0, b: b1 }) = sk.curves.get(lb_idx).map(|c| c.kind.clone()) else {
+        return Err(bad(cmd, "expected a line"));
+    };
+    let (ea_is_a, ea, fa) = if a0 == arc_s || a0 == arc_e {
+        (true, a0, a1)
+    } else if a1 == arc_s || a1 == arc_e {
+        (false, a1, a0)
+    } else {
+        return Err(bad(cmd, "the arc does not meet the first line"));
+    };
+    let (eb_is_a, eb, fb) = if b0 == arc_s || b0 == arc_e {
+        (true, b0, b1)
+    } else if b1 == arc_s || b1 == arc_e {
+        (false, b1, b0)
+    } else {
+        return Err(bad(cmd, "the arc does not meet the second line"));
+    };
+    if ea == eb {
+        return Err(bad(cmd, "the arc must join two separate line endpoints"));
+    }
+    if fa == fb || fa == eb || fb == ea {
+        return Err(bad(cmd, "removing this arc would collapse a line to zero length"));
+    }
+
+    let (Some(p_fa), Some(p_ea), Some(p_fb), Some(p_eb)) = (sk.point(fa), sk.point(ea), sk.point(fb), sk.point(eb)) else {
+        return Err(bad(cmd, "missing endpoint coordinates"));
+    };
+    let (da, db) = (p_ea - p_fa, p_eb - p_fb);
+    let den = da.cross(db);
+    if den.abs() <= 1e-9 * da.len() * db.len() {
+        return Err(bad(cmd, "the lines are parallel"));
+    }
+    let t = (p_fb - p_fa).cross(db) / den;
+    let meet = p_fa + da * t;
+    if !(meet.is_finite() && meet.len() < 1e7) {
+        return Err(bad(cmd, "the lines meet too far away"));
+    }
+    if meet.dist(p_fa) <= 1e-6 || meet.dist(p_fb) <= 1e-6 {
+        return Err(bad(cmd, "removing this arc would collapse a line to zero length"));
+    }
+
+    let la_id = sk.curves[la_idx].id.clone();
+    let lb_id = sk.curves[lb_idx].id.clone();
+
+    // Re-link any Equal sibling arcs/circles unconditionally so removing an intermediate arc does
+    // not sever an Equal chain, and migrate Radius/Diameter if this arc was the carrier.
+    let mut siblings: Vec<usize> = sk
+        .constraints
+        .iter()
+        .filter_map(|k| match k.kind {
+            ConstraintKind::Equal { a, b } if a == arc_idx && b != arc_idx => Some(b),
+            ConstraintKind::Equal { a, b } if b == arc_idx && a != arc_idx => Some(a),
+            _ => None,
+        })
+        .filter(|&i| matches!(sk.curves.get(i).map(|c| &c.kind), Some(CurveKind::Arc { .. } | CurveKind::Circle { .. })))
+        .collect();
+    siblings.sort_unstable();
+    siblings.dedup();
+    if let Some(&keeper) = siblings.first() {
+        let size_of = |driving_only: bool| {
+            sk.constraints.iter().find_map(|k| {
+                if driving_only && k.driven {
+                    return None;
+                }
+                match k.kind {
+                    ConstraintKind::Radius { c, value } if c == arc_idx => Some((false, value, k.param.clone(), k.driven)),
+                    ConstraintKind::Diameter { c, value } if c == arc_idx => Some((true, value, k.param.clone(), k.driven)),
+                    _ => None,
+                }
+            })
+        };
+        let size_info = size_of(true).or_else(|| size_of(false));
+        if let Some((is_diam, val, param, driven)) = size_info {
+            let has_size = sk.constraints.iter().any(|k| {
+                (driven || !k.driven)
+                    && matches!(k.kind, ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } if c == keeper)
+            });
+            if !has_size {
+                let kind = if is_diam {
+                    ConstraintKind::Diameter { c: keeper, value: val }
+                } else {
+                    ConstraintKind::Radius { c: keeper, value: val }
+                };
+                if let Ok(cid) = sk.add_constraint(kind, param)
+                    && driven
+                    && let Some(c) = sk.constraints.iter_mut().find(|x| x.id == cid)
+                {
+                    c.driven = true;
+                }
+            }
+        }
+        for &other in &siblings[1..] {
+            let already = sk.constraints.iter().any(|k| {
+                matches!(k.kind, ConstraintKind::Equal { a, b } if (a == keeper && b == other) || (a == other && b == keeper))
+            });
+            if !already {
+                let _ = add_c(sk, ConstraintKind::Equal { a: keeper, b: other });
+            }
+        }
+    }
+
+    // Remove the fillet arc (also drops its Tangent/Radius/Equal constraints and orphan center).
+    sk.remove_curves(&[arc_idx]);
+
+    let Some(la) = sk.curve_index(&la_id) else { return Err(bad(cmd, "first line disappeared")) };
+    let Some(lb) = sk.curve_index(&lb_id) else { return Err(bad(cmd, "second line disappeared")) };
+    let Some(CurveKind::Line { a: na0, b: na1 }) = sk.curves.get(la).map(|c| c.kind.clone()) else {
+        return Err(bad(cmd, "first curve is no longer a line"));
+    };
+    let Some(CurveKind::Line { a: nb0, b: nb1 }) = sk.curves.get(lb).map(|c| c.kind.clone()) else {
+        return Err(bad(cmd, "second curve is no longer a line"));
+    };
+    let ea = if ea_is_a { na0 } else { na1 };
+    let eb = if eb_is_a { nb0 } else { nb1 };
+    let fa = if ea_is_a { na1 } else { na0 };
+    let fb = if eb_is_a { nb1 } else { nb0 };
+    if ea == eb {
+        return Ok(());
+    }
+
+    // Remap constraints from `from` -> `to`, dropping any degenerate self-point or now-redundant
+    // on-line constraints and deduplicating any newly identical constraints.
+    let remap_point_constraints = |sk: &mut Sketch, from: usize, to: usize| {
+        let mut moved: Vec<(solidcraft_sketch::Constraint, bool)> = Vec::with_capacity(sk.constraints.len());
+        for mut k in std::mem::take(&mut sk.constraints) {
+            let before = k.kind.clone();
+            k.kind.remap(&|x| Some(if x == from { to } else { x }), &Some);
+            let changed = k.kind != before;
+            let degenerate = match k.kind {
+                ConstraintKind::Coincident { p, q }
+                | ConstraintKind::HorizontalPoints { p, q }
+                | ConstraintKind::VerticalPoints { p, q }
+                | ConstraintKind::Distance { p, q, .. }
+                | ConstraintKind::DistanceX { p, q, .. }
+                | ConstraintKind::DistanceY { p, q, .. }
+                | ConstraintKind::Symmetric { p, q, .. } => p == q,
+                ConstraintKind::PointOnCurve { p, c } | ConstraintKind::PointAlong { p, c, .. } => p == to && (c == la || c == lb),
+                ConstraintKind::Midpoint { p, l } | ConstraintKind::PointLineDistance { p, l, .. } => p == to && (l == la || l == lb),
+                _ => false,
+            };
+            if degenerate {
+                continue;
+            }
+            moved.push((k, changed));
+        }
+        let same_kind = |a: &ConstraintKind, b: &ConstraintKind| match (a, b) {
+            (ConstraintKind::Coincident { p: p1, q: q1 }, ConstraintKind::Coincident { p: p2, q: q2 })
+            | (ConstraintKind::HorizontalPoints { p: p1, q: q1 }, ConstraintKind::HorizontalPoints { p: p2, q: q2 })
+            | (ConstraintKind::VerticalPoints { p: p1, q: q1 }, ConstraintKind::VerticalPoints { p: p2, q: q2 }) => {
+                (p1 == p2 && q1 == q2) || (p1 == q2 && q1 == p2)
+            }
+            (ConstraintKind::Distance { p: p1, q: q1, value: v1 }, ConstraintKind::Distance { p: p2, q: q2, value: v2 }) => {
+                ((p1 == p2 && q1 == q2) || (p1 == q2 && q1 == p2)) && v1 == v2
+            }
+            (ConstraintKind::Symmetric { p: p1, q: q1, l: l1 }, ConstraintKind::Symmetric { p: p2, q: q2, l: l2 }) => {
+                ((p1 == p2 && q1 == q2) || (p1 == q2 && q1 == p2)) && l1 == l2
+            }
+            _ => a == b,
+        };
+        let same = |a: &solidcraft_sketch::Constraint, b: &solidcraft_sketch::Constraint| same_kind(&a.kind, &b.kind) && a.param == b.param;
+        let repeats: Vec<bool> = moved
+            .iter()
+            .enumerate()
+            .map(|(i, (k, changed))| *changed && moved.iter().enumerate().any(|(j, (o, o_changed))| j != i && same(k, o) && (j < i || !*o_changed)))
+            .collect();
+        sk.constraints = moved.into_iter().zip(repeats).filter(|(_, rep)| !rep).map(|((k, _), _)| k).collect();
+    };
+
+    // Check for a virtual sharp corner point created earlier by `keep_corner` (held on both lines'
+    // extensions near `meet`). Reusing it preserves all dimensions that measured to the corner.
+    let vc = (0..sk.points.len()).find(|&p| {
+        p != ea
+            && p != eb
+            && p != fa
+            && p != fb
+            && sk.point(p).is_some_and(|q| q.dist(meet) <= 1e-3 * (1.0 + meet.len()))
+            && sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::PointOnCurve { p: kp, c } if kp == p && c == la))
+            && sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::PointOnCurve { p: kp, c } if kp == p && c == lb))
+    });
+
+    if let Some(vc) = vc {
+        sk.constraints.retain(|k| !matches!(k.kind, ConstraintKind::PointOnCurve { p, c } if p == vc && (c == la || c == lb)));
+        if vc != 0 && sk.points.get(vc).is_some_and(|q| !q.fixed && q.exprs.is_none() && q.link.is_none()) {
+            sk.points[vc].pos = meet;
+        }
+        reattach(sk, la, ea, vc);
+        reattach(sk, lb, eb, vc);
+        let mut to_remove: Vec<usize> = Vec::new();
+        for old_end in [ea, eb] {
+            if old_end != 0
+                && old_end != vc
+                && !sk.curves.iter().any(|c| c.kind.uses(old_end))
+                && !is_pinned_away(sk, old_end, meet)
+            {
+                remap_point_constraints(sk, old_end, vc);
+                to_remove.push(old_end);
+            }
+        }
+        if !to_remove.is_empty() {
+            to_remove.sort_unstable();
+            to_remove.dedup();
+            sk.remove_points(&to_remove);
+        }
+        return Ok(());
+    }
+
+    let ea_other = sk.curves.iter().enumerate().any(|(i, c)| i != la && c.kind.uses(ea));
+    let eb_other = sk.curves.iter().enumerate().any(|(i, c)| i != lb && c.kind.uses(eb));
+    let ea_immobile = ea_other || is_pinned_away(sk, ea, meet);
+    let eb_immobile = eb_other || is_pinned_away(sk, eb, meet);
+
+    if !ea_immobile && !eb_immobile {
+        let (keep, gone) = if eb == 0 { (eb, ea) } else { (ea, eb) };
+        if keep != 0 && sk.points.get(keep).is_some_and(|q| !q.fixed && q.exprs.is_none() && q.link.is_none()) {
+            sk.points[keep].pos = meet;
+        }
+        if keep != 0
+            && let Some(held) = sk.points.get(gone).map(|q| (q.fixed, q.exprs.clone(), q.link.clone()))
+            && let Some(q) = sk.points.get_mut(keep)
+        {
+            q.fixed |= held.0;
+            if q.exprs.is_none() {
+                q.exprs = held.1;
+            }
+            if q.link.is_none() {
+                q.link = held.2;
+            }
+        }
+        for c in sk.curves.iter_mut() {
+            c.kind.map_points(&|x| if x == gone { keep } else { x });
+        }
+        remap_point_constraints(sk, gone, keep);
+        if gone != 0 {
+            sk.remove_points(&[gone]);
+        }
+    } else if !ea_immobile && eb_immobile {
+        if ea != 0 && sk.points.get(ea).is_some_and(|q| !q.fixed && q.exprs.is_none() && q.link.is_none()) {
+            sk.points[ea].pos = meet;
+        }
+        reattach(sk, lb, eb, ea);
+    } else if ea_immobile && !eb_immobile {
+        if eb != 0 && sk.points.get(eb).is_some_and(|q| !q.fixed && q.exprs.is_none() && q.link.is_none()) {
+            sk.points[eb].pos = meet;
+        }
+        reattach(sk, la, ea, eb);
+    } else {
+        let np = sk.add_point(meet, None)?;
+        reattach(sk, la, ea, np);
+        reattach(sk, lb, eb, np);
+    }
+    Ok(())
+}
+
+/// Sharpen a corner (`sketch.fillet` with `radius: 0`):
+/// - `{point}`: if the point is an end of a fillet arc between two lines, remove that arc and
+///   extend/join them; if two lines already meet there sharply, keep them as-is.
+/// - `{arc}`: remove the fillet arc and extend/join its two lines.
+/// - `{a, b}`: if an arc bridges the two lines (or one of `a`/`b` is the arc), remove it and
+///   extend/join the two lines; otherwise extend/trim the two lines to their sharp intersection.
+fn sharpen_corner(sk: &mut Sketch, q: &Value, cmd: &str) -> Result<()> {
+    // Check `point` before `arc` to match `FilletCorner::read`, `refuse_offset_corner`, and `release_corner_offsets`.
+    if let Some(r) = str_(q, "point") {
+        let pt = sk.resolve_point(r).ok_or_else(|| bad(cmd, format!("unknown point `{r}`")))?;
+        let candidate_arcs: Vec<(usize, usize, usize, bool)> = (0..sk.curves.len())
+            .filter_map(|i| {
+                if sk.is_linked_curve(i) {
+                    return None;
+                }
+                let CurveKind::Arc { a: arc_s, b: arc_e, .. } = sk.curves.get(i)?.kind else { return None };
+                if arc_s != pt && arc_e != pt {
+                    return None;
+                }
+                let (la, lb) = (line_at_arc_end(sk, arc_s, i)?, line_at_arc_end(sk, arc_e, i)?);
+                Some((i, la, lb, sk.curves[i].construction))
+            })
+            .collect();
+        if let Some(&(arc_idx, la, lb, _)) = candidate_arcs.iter().find(|x| !x.3).or_else(|| candidate_arcs.first()) {
+            return remove_arc_and_join_lines(sk, arc_idx, la, lb, cmd);
+        }
+        let line_count = (0..sk.curves.len())
+            .filter(|&i| {
+                !sk.is_linked_curve(i)
+                    && matches!(sk.curves.get(i).map(|c| &c.kind), Some(CurveKind::Line { a, b }) if *a == pt || *b == pt)
+            })
+            .count();
+        if line_count >= 2 {
+            return Ok(());
+        }
+        return Err(bad(cmd, "radius 0 needs a fillet arc or two lines"));
+    }
+    if let Some(arc_id) = str_(q, "arc") {
+        let arc_idx = sk.curve_index(arc_id).ok_or_else(|| bad(cmd, format!("unknown curve `{arc_id}`")))?;
+        let Some(CurveKind::Arc { a: arc_s, b: arc_e, .. }) = sk.curves.get(arc_idx).map(|c| c.kind.clone()) else {
+            return Err(bad(cmd, format!("`{arc_id}` is not an arc")));
+        };
+        let (Some(la), Some(lb)) = (line_at_arc_end(sk, arc_s, arc_idx), line_at_arc_end(sk, arc_e, arc_idx)) else {
+            return Err(bad(cmd, format!("arc `{arc_id}` must connect two lines to remove it with radius 0")));
+        };
+        return remove_arc_and_join_lines(sk, arc_idx, la, lb, cmd);
+    }
+
+    let a_id = str_(q, "a").ok_or_else(|| bad(cmd, "`a` must be a curve"))?;
+    let b_id = str_(q, "b").ok_or_else(|| bad(cmd, "`b` must be a curve"))?;
+    let ca = sk.curve_index(a_id).ok_or_else(|| bad(cmd, format!("unknown curve `{a_id}`")))?;
+    let cb = sk.curve_index(b_id).ok_or_else(|| bad(cmd, format!("unknown curve `{b_id}`")))?;
+    if ca == cb {
+        return Err(bad(cmd, "select two distinct lines or a fillet arc"));
+    }
+
+    match (sk.curves.get(ca).map(|c| c.kind.clone()), sk.curves.get(cb).map(|c| c.kind.clone())) {
+        (Some(CurveKind::Arc { a: arc_s, b: arc_e, .. }), Some(CurveKind::Line { .. })) => {
+            let (Some(la), Some(lb)) = (line_at_arc_end(sk, arc_s, ca), line_at_arc_end(sk, arc_e, ca)) else {
+                return Err(bad(cmd, format!("arc `{a_id}` must connect two lines to remove it with radius 0")));
+            };
+            if cb != la && cb != lb {
+                return Err(bad(cmd, format!("`{b_id}` does not meet arc `{a_id}`")));
+            }
+            remove_arc_and_join_lines(sk, ca, la, lb, cmd)
+        }
+        (Some(CurveKind::Line { .. }), Some(CurveKind::Arc { a: arc_s, b: arc_e, .. })) => {
+            let (Some(la), Some(lb)) = (line_at_arc_end(sk, arc_s, cb), line_at_arc_end(sk, arc_e, cb)) else {
+                return Err(bad(cmd, format!("arc `{b_id}` must connect two lines to remove it with radius 0")));
+            };
+            if ca != la && ca != lb {
+                return Err(bad(cmd, format!("`{a_id}` does not meet arc `{b_id}`")));
+            }
+            remove_arc_and_join_lines(sk, cb, la, lb, cmd)
+        }
+        (Some(CurveKind::Line { a: a0, b: a1 }), Some(CurveKind::Line { a: b0, b: b1 })) => {
+            if a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1 {
+                return Ok(());
+            }
+            // Include linked arcs in the search so `remove_arc_and_join_lines` reports a clear error
+            // instead of silently falling through to `meet_lines`; prefer non-construction arcs.
+            let is_bridge = |i: usize| {
+                i != ca
+                    && i != cb
+                    && matches!(
+                        sk.curves.get(i).map(|c| &c.kind),
+                        Some(CurveKind::Arc { a: s, b: e, .. })
+                            if ((*s == a0 || *s == a1) && (*e == b0 || *e == b1))
+                                || ((*e == a0 || *e == a1) && (*s == b0 || *s == b1))
+                    )
+            };
+            let bridging = (0..sk.curves.len())
+                .find(|&i| is_bridge(i) && sk.curves.get(i).is_some_and(|c| !c.construction))
+                .or_else(|| (0..sk.curves.len()).find(|&i| is_bridge(i)));
+            if let Some(arc_idx) = bridging {
+                return remove_arc_and_join_lines(sk, arc_idx, ca, cb, cmd);
+            }
+            meet_lines(sk, q, cmd)
+        }
+        _ => Err(bad(cmd, "radius 0 removes a fillet arc between two lines or extends two lines to a sharp corner")),
+    }
 }
 
 /// Join two parallel lines with a half circle tangent to both: its diameter is their spacing,

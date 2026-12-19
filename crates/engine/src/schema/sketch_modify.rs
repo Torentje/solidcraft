@@ -291,6 +291,107 @@ fn corner_forms(schema: &mut Schema) {
     one_of_these(schema, &[&["point"], &["a", "b"], &["points"]]);
 }
 
+/// One corner or fillet arc in [`FilletCornerSelection::points`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum FilletCorner {
+    /// The corner point's reference (`l1.end`).
+    Point(String),
+    /// The two curves that meet at the corner, by id.
+    Lines { a: String, b: String },
+    /// An existing fillet arc to remove with `radius: 0`, restoring a sharp corner between its two lines.
+    Arc(String),
+}
+
+impl FilletCorner {
+    fn read(p: &Value) -> Read<FilletCorner> {
+        if let Some(point) = str_(p, "point") {
+            return Ok(FilletCorner::Point(point.to_string()));
+        }
+        if let Some(arc) = str_(p, "arc") {
+            return Ok(FilletCorner::Arc(arc.to_string()));
+        }
+        let line = |key: &str| str_(p, key).map(str::to_string).ok_or_else(|| format!("`{key}` must be a line"));
+        Ok(FilletCorner::Lines { a: line("a")?, b: line("b")? })
+    }
+
+    fn read_entry(entry: &Value) -> Read<FilletCorner> {
+        match entry {
+            Value::Object(o) if o.contains_key("a") || o.contains_key("b") || o.contains_key("point") || o.contains_key("arc") => {
+                FilletCorner::read(entry)
+            }
+            _ => FilletCorner::read(&json!({ "point": entry })),
+        }
+    }
+}
+
+impl JsonSchema for FilletCorner {
+    fn schema_name() -> Cow<'static, str> {
+        "SketchFilletCorner".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A corner: its point\'s reference (\"l1.end\"), or {\"point\"}, or {\"a\", \"b\"}, the two curves that meet there, or {\"arc\"} (with radius 0).",
+            "anyOf": [
+                {"type": "string"},
+                {"type": "object", "properties": {"point": {"type": "string"}}, "required": ["point"]},
+                {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}, "required": ["a", "b"]},
+                {"type": "object", "properties": {"arc": {"type": "string"}}, "required": ["arc"]}
+            ]
+        })
+    }
+}
+
+/// The corners a fillet works on: `points`, a list of corners/arcs, or one `point`, `arc`, or
+/// `a` and `b` pair.
+#[derive(Debug, JsonSchema)]
+pub struct FilletCornerSelection {
+    /// A corner's point reference (`l1.end`): the point two curves share. Used when `points` is
+    /// not a list; it takes the place of `arc`, `a` and `b` when it is text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// One of the two curves that meet at the corner (used when `point` and `arc` are not text).
+    /// Two lines that share no end are first brought to where they meet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub a: Option<String>,
+    /// The other curve of the corner (see `a`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub b: Option<String>,
+    /// An existing fillet arc to remove with `radius: 0`, restoring a sharp corner between its two lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub arc: Option<String>,
+    /// Several corners in one go, 1 to 500, all cut alike: each a point reference, `{a, b}`, or
+    /// `{arc}` (an object with `point`, `a`, `b` or `arc`). When it is a list, `point`, `a`, `b`
+    /// and `arc` are not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<FilletCorner>>,
+}
+
+impl FilletCornerSelection {
+    fn read(p: &Value) -> Read<FilletCornerSelection> {
+        let mut selection = FilletCornerSelection { point: None, a: None, b: None, arc: None, points: None };
+        match p.get("points").and_then(Value::as_array) {
+            Some(list) if !list.is_empty() && list.len() <= MAX_CORNERS => {
+                selection.points = Some(list.iter().map(FilletCorner::read_entry).collect::<Read<Vec<_>>>()?);
+            }
+            Some(_) => return Err(format!("`points` must list 1…{MAX_CORNERS} corners")),
+            None => match FilletCorner::read(p)? {
+                FilletCorner::Point(point) => selection.point = Some(point),
+                FilletCorner::Lines { a, b } => (selection.a, selection.b) = (Some(a), Some(b)),
+                FilletCorner::Arc(arc) => selection.arc = Some(arc),
+            },
+        }
+        Ok(selection)
+    }
+}
+
+/// The forms a fillet corner is given in, for [`FilletParams`].
+fn fillet_corner_forms(schema: &mut Schema) {
+    one_of_these(schema, &[&["point"], &["a", "b"], &["arc"], &["points"]]);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Trim, break, extend
 
@@ -570,12 +671,12 @@ pub struct FilletParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub at: Option<Vec2>,
-    /// The radius: a number in mm or a length expression, above 0.
+    /// The radius: a number in mm or a length expression, 0 or above (0 removes a fillet arc and extends/joins its two lines into a sharp corner).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LengthExpr")]
     pub radius: Option<Expr>,
     #[serde(flatten)]
-    pub corners: CornerSelection,
+    pub corners: FilletCornerSelection,
     /// For two parallel lines `a` and `b` that share no end: which end the half circle that joins
     /// them closes, `start` (default) or `end`, along line `a`'s direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -587,7 +688,7 @@ pub struct FilletParams {
 
 fn fillet_required(schema: &mut Schema) {
     require(schema, "radius");
-    corner_forms(schema);
+    fillet_corner_forms(schema);
 }
 
 impl FilletParams {
@@ -596,7 +697,7 @@ impl FilletParams {
             None => None,
             Some(_) => Some(expr(p, "radius").ok_or_else(|| format!("`radius` {}", params::expr_problem(p.get("radius"))))?),
         };
-        let corners = CornerSelection::read(p)?;
+        let corners = FilletCornerSelection::read(p)?;
         let end = match str_(p, "end") {
             None => None,
             Some(e @ ("start" | "end")) => Some(e.to_string()),

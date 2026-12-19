@@ -1912,9 +1912,35 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             // The engine keeps its millimetre API; bare UI values use the design unit.
             // Keep expressions intact so the radius remains a driving dimension.
             let radius = crate::length_input::expression(&app.session.doc, size, ValueKind::Length);
+            let is_zero = crate::length_input::eval(&app.session.doc, size.trim(), ValueKind::Length)
+                .is_ok_and(|v| v.is_finite() && (0.0..=1e-9).contains(&v));
+            let all_arcs = !lines.is_empty()
+                && app.session.active_sketch.is_some_and(|sid| {
+                    let state = crate::open_meshing::session_world(&app.session);
+                    state.sketch(sid).is_some_and(|sw| {
+                        lines.iter().all(|id| {
+                            sw.sketch
+                                .curve_index(id)
+                                .and_then(|i| sw.sketch.curves.get(i))
+                                .is_some_and(|c| matches!(c.kind, solidcraft_engine::sketch::CurveKind::Arc { .. }))
+                        })
+                    })
+                });
             match (corners.is_empty(), lines.as_slice()) {
                 (true, []) => return Err("select the corners to round first".into()),
                 (false, []) => ("sketch.fillet", json!({"points": corners, "radius": radius})),
+                // Radius 0 with one or more fillet arcs selected: remove each arc and restore its
+                // sharp corner. Keep `[a, b]` for two arcs when radius > 0 so rounding where two
+                // arcs meet still works as before.
+                (true, arcs) if all_arcs && (is_zero || arcs.len() != 2) => {
+                    let entries: Vec<Value> = arcs.iter().map(|id| json!({"arc": id})).collect();
+                    ("sketch.fillet", json!({"points": entries, "radius": radius}))
+                }
+                (false, arcs) if is_zero && all_arcs => {
+                    let mut entries: Vec<Value> = corners.iter().map(|c| json!(c)).collect();
+                    entries.extend(arcs.iter().map(|id| json!({"arc": id})));
+                    ("sketch.fillet", json!({"points": entries, "radius": radius}))
+                }
                 // Two lines name their corner even where other lines end at its point (#1824).
                 // `end` only matters for two parallel lines, which a half circle joins at the
                 // start of the first line, or at its end with "Other end" (#16238).
